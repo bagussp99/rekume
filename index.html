@@ -521,7 +521,7 @@
       display: grid; place-items: center; border-radius: 8px;
     }
     .modal-close:hover { background: var(--bg); color: var(--text); }
-    .modal-body { padding: 18px 20px; overflow-y: auto; flex: 1; }
+    .modal-body { padding: 18px 20px; overflow-y: auto; flex: 0 1 auto; min-height: 0; -webkit-overflow-scrolling: touch; }
     .modal-foot {
       padding: 12px 20px calc(14px + env(safe-area-inset-bottom));
       display: flex; justify-content: flex-end; gap: 8px;
@@ -654,10 +654,12 @@
     }
     @media (max-width: 640px) {
       dialog {
+        position: fixed;
+        inset: auto 0 0 0;
         width: 100%; max-width: 100%;
         border-radius: 20px 20px 0 0;
-        margin: auto auto 0 auto;
-        max-height: 92dvh;
+        margin: 0;
+        max-height: 88dvh;
       }
       .grid-2 { grid-template-columns: 1fr; }
       .item-row { grid-template-columns: 1fr 1fr; }
@@ -839,6 +841,15 @@
           <div id="statNet" class="card-amount">Rp 0</div>
           <div id="statNetNote" class="card-sub">Pemasukan dikurangi pengeluaran</div>
         </div>
+      </div>
+
+      <!-- Offline Status & Sync Queue Banner -->
+      <div id="offlineBanner" class="recurring-banner hidden" style="background:var(--amber-soft);border-color:rgba(180,105,14,0.35)">
+        <div>
+          <strong id="offlineBannerTitle" style="color:var(--amber)">Sedang Offline</strong>
+          <span id="offlineBannerSub">Transaksi baru disimpan di HP dan dikirim otomatis saat online.</span>
+        </div>
+        <button type="button" id="syncOfflineBtn" class="btn btn-primary btn-sm hidden">Kirim Sekarang</button>
       </div>
 
       <!-- 1-Click Recurring Banner (muncul jika ada rutin belum dicatat) -->
@@ -1768,16 +1779,112 @@
         $('yearSelect').value = String(state.year);
       }
 
+      const CACHE_PREFIX = 'rekume_dash_cache_';
+      const QUEUE_KEY = 'rekume_offline_queue';
+      let isFlushingQueue = false;
+
+      function getOfflineQueue() {
+        try { return JSON.parse(localStorage.getItem(QUEUE_KEY) || '[]'); } catch (e) { return []; }
+      }
+      function saveOfflineQueue(list) {
+        try { localStorage.setItem(QUEUE_KEY, JSON.stringify(list)); } catch (e) {}
+      }
+      function isOfflineNetworkError(err) {
+        if (!navigator.onLine) return true;
+        return /Failed to fetch|NetworkError|Load failed|network/i.test(String((err && err.message) || err || ''));
+      }
+      function enqueueOfflineTx(payload) {
+        if (!state.user) return;
+        const q = getOfflineQueue();
+        q.push({
+          id: 'q_' + Date.now() + '_' + Math.random().toString(36).slice(2, 6),
+          userId: state.user.userId,
+          payload: { type: payload.type, date: payload.date, items: payload.items, receipt: null },
+          queuedAt: Date.now()
+        });
+        saveOfflineQueue(q);
+        updateOfflineBanner();
+      }
+      function updateOfflineBanner() {
+        const banner = $('offlineBanner');
+        if (!banner || !state.user) return;
+        const myQ = getOfflineQueue().filter((x) => x.userId === state.user.userId);
+        const totalItems = myQ.reduce((s, x) => s + ((x.payload && x.payload.items && x.payload.items.length) || 0), 0);
+        if (!navigator.onLine) {
+          banner.classList.remove('hidden');
+          $('offlineBannerTitle').textContent = 'Mode Offline';
+          $('offlineBannerSub').textContent = totalItems
+            ? `${totalItems} item tersimpan di HP — akan otomatis dikirim ke Sheets saat sinyal balik.`
+            : 'Menampilkan data terakhir. Kamu tetap bisa input + Catat (tanpa foto struk).';
+          $('syncOfflineBtn').classList.add('hidden');
+        } else if (totalItems > 0) {
+          banner.classList.remove('hidden');
+          $('offlineBannerTitle').textContent = `${totalItems} item offline siap dikirim`;
+          $('offlineBannerSub').textContent = 'Koneksi aktif. Tekan Kirim Sekarang jika belum terkirim otomatis.';
+          $('syncOfflineBtn').classList.remove('hidden');
+        } else {
+          banner.classList.add('hidden');
+        }
+      }
+      async function flushOfflineQueue(manual) {
+        if (isFlushingQueue || !state.token || !state.user || !navigator.onLine) return;
+        const all = getOfflineQueue();
+        const myQ = all.filter((x) => x.userId === state.user.userId);
+        if (!myQ.length) { updateOfflineBanner(); return; }
+        isFlushingQueue = true;
+        const btn = $('syncOfflineBtn');
+        if (btn) { btn.disabled = true; btn.textContent = 'Mengirim...'; }
+        let sentItems = 0;
+        try {
+          for (const entry of myQ) {
+            const res = await callServer('addTransactionsBatch', state.token, entry.payload);
+            if (!res || !res.ok) {
+              if (manual) showToast((res && res.error) || 'Sebagian antrean gagal dikirim.', true);
+              break;
+            }
+            sentItems += (res.count || entry.payload.items.length);
+            saveOfflineQueue(getOfflineQueue().filter((x) => x.id !== entry.id));
+          }
+          if (sentItems > 0) {
+            showToast(`Sinkronisasi offline selesai: ${sentItems} transaksi terkirim.`);
+            await loadDashboard();
+          }
+        } catch (err) {
+          if (String(err.message || err).includes('UNAUTHORIZED')) {
+            clearSession(); showLogin();
+            showToast('Sesi berakhir — login PIN lagi untuk mengirim antrean offline.', true);
+          } else if (manual) {
+            showToast('Belum bisa terhubung ke server, antrean tetap aman di HP.', true);
+          }
+        } finally {
+          isFlushingQueue = false;
+          if (btn) { btn.disabled = false; btn.textContent = 'Kirim Sekarang'; }
+          updateOfflineBanner();
+        }
+      }
+
       async function loadDashboard() {
         try {
           const res = await callServer('getDashboardData', state.token, state.year, state.month);
           if (!res || !res.ok) throw new Error((res && res.error) || 'Gagal memuat data.');
           state.data = res;
           if (res.userCategories) state.userCategories = res.userCategories;
+          try { localStorage.setItem(CACHE_PREFIX + state.user.userId, JSON.stringify(res)); } catch (e) {}
           renderDashboard();
+          updateOfflineBanner();
         } catch (err) {
           if (String(err.message || err).includes('UNAUTHORIZED')) {
             clearSession(); showLogin(); showToast('Sesi berakhir, silakan masuk kembali.', true);
+          } else if (isOfflineNetworkError(err)) {
+            let cached = null;
+            try { cached = JSON.parse(localStorage.getItem(CACHE_PREFIX + state.user.userId) || 'null'); } catch (e) {}
+            if (cached) {
+              state.data = cached;
+              if (cached.userCategories) state.userCategories = cached.userCategories;
+              renderDashboard();
+            }
+            updateOfflineBanner();
+            showToast('Mode offline — menampilkan data terakhir tersimpan.');
           } else {
             showToast('Gagal memuat data: ' + (err.message || err), true);
           }
@@ -2073,6 +2180,7 @@
         $('txItemsContainer').innerHTML = '';
         addItemRow();
         renderQuickAddChips();
+        $('txReceipt').disabled = !navigator.onLine;
         $('txModal').showModal();
       }
 
@@ -2190,7 +2298,7 @@
         });
       }
 
-      function showApp() { $('loginView').classList.add('hidden'); $('appView').classList.remove('hidden'); loadDashboard(); }
+      function showApp() { $('loginView').classList.add('hidden'); $('appView').classList.remove('hidden'); updateOfflineBanner(); loadDashboard().then(() => { if (navigator.onLine) flushOfflineQueue(false); }); }
       function showLogin() { $('appView').classList.add('hidden'); $('loginView').classList.remove('hidden'); $('loginPin').value = ''; }
 
       /* ==================== EVENT BINDINGS ==================== */
@@ -2336,8 +2444,14 @@
             category: r.querySelector('.item-cat').value,
             notes: r.querySelector('.item-notes').value.trim()
           }));
-          const receipt = await prepareReceiptFile($('txReceipt').files[0]);
-          const payload = { type: state.txType, date: $('txDate').value, items, receipt };
+          const payload = { type: state.txType, date: $('txDate').value, items, receipt: null };
+          if (!navigator.onLine) {
+            enqueueOfflineTx(payload);
+            $('txModal').close();
+            showToast(`Tersimpan offline (${items.length} item). Akan dikirim saat online.`);
+            return;
+          }
+          payload.receipt = await prepareReceiptFile($('txReceipt').files[0]);
           const res = await callServer('addTransactionsBatch', state.token, payload);
           if (!res || !res.ok) { showToast((res && res.error) || 'Gagal menyimpan.', true); return; }
           $('txModal').close();
@@ -2345,7 +2459,21 @@
           const [y, m] = payload.date.split('-').map(Number);
           state.year = y; state.month = m; $('yearSelect').value = String(y); $('monthSelect').value = String(m);
           loadDashboard();
-        } catch (err) { showToast(err.message || 'Gagal menyimpan.', true); }
+        } catch (err) {
+          if (isOfflineNetworkError(err)) {
+            const items = Array.from($('txItemsContainer').querySelectorAll('.item-row')).map((r) => ({
+              title: r.querySelector('.item-title').value.trim(),
+              amount: Number(r.querySelector('.item-amount').value),
+              category: r.querySelector('.item-cat').value,
+              notes: r.querySelector('.item-notes').value.trim()
+            }));
+            enqueueOfflineTx({ type: state.txType, date: $('txDate').value, items, receipt: null });
+            $('txModal').close();
+            showToast(`Koneksi putus — ${items.length} item disimpan offline (tanpa struk).`);
+          } else {
+            showToast(err.message || 'Gagal menyimpan.', true);
+          }
+        }
         finally { btn.disabled = false; btn.textContent = 'Simpan'; }
       });
 
@@ -2700,6 +2828,9 @@
         applyTheme(next);
         try { localStorage.setItem('rekume_theme', next); } catch (e) {}
       });
+      window.addEventListener('online', () => { updateOfflineBanner(); flushOfflineQueue(false); });
+      window.addEventListener('offline', () => { updateOfflineBanner(); });
+      $('syncOfflineBtn').addEventListener('click', () => flushOfflineQueue(true));
       if (isHostedWeb && 'serviceWorker' in navigator) {
         navigator.serviceWorker.register('./sw.js').catch(() => {});
       }
